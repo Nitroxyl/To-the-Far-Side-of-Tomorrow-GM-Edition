@@ -295,7 +295,8 @@ function santaraImporterUI(){
   }).join('')+
   '<div class="mega-entry"><div><b>Mega Greninja: Perfected Ninjutsu</b><p class="hint">Apply the new Skill Link + Technician ability to an existing Mega Greninja definition and any existing Mega assignments, without changing their stats, artwork or stones.</p></div><button type="button" class="btn small" data-act="santara-greninja-revision">Apply revision</button></div>'+
   '<div class="mega-entry"><div><b>Lucario: both Mega revisions + Aura Lance</b><p class="hint">Update Mega Lucario to 155 Attack / 122 Speed, retain Mega Lucario Z’s stats and Aura Guard, publish its exclusive 95 BP Aura Lance, and update existing assignments. Artwork and Mega Stones are preserved. Mach Punch and Wide Guard remain GM-tutor moves.</p></div><button type="button" class="btn small" data-act="santara-lucario-revision">Apply Lucario revision</button></div>'+
-  '<div class="mega-entry"><div><b>Mega Baxcalibur: Trick Room rework</b><p class="hint">Update Mega Baxcalibur to 115 / 205 / 150 / 75 / 125 / 30 (700 BST), Dragon/Ice and Sword of Ruin. Synchronizes existing Mega assignments while keeping Pokémon, moves, HP, artwork and required stones unchanged.</p></div><button type="button" class="btn small" data-act="santara-baxcalibur-revision">Apply Baxcalibur revision</button></div></section>';
+  '<div class="mega-entry"><div><b>Mega Baxcalibur: Trick Room rework</b><p class="hint">Update Mega Baxcalibur to 115 / 205 / 150 / 75 / 125 / 30 (700 BST), Dragon/Ice and Sword of Ruin. Synchronizes existing Mega assignments while keeping Pokémon, moves, HP, artwork and required stones unchanged.</p></div><button type="button" class="btn small" data-act="santara-baxcalibur-revision">Apply Baxcalibur revision</button></div>'+
+  '<div class="mega-entry"><div><b>Mega Absol Z + Mega Garchomp Z: finalized reworks</b><p class="hint">Apply the final stats, typings and Foretold Ruin / Skybreaker abilities, register Calamity Slash and Machbreak, and synchronize existing Mega assignments. Keeps artwork, active forms, held items, HP, moves and required stones.</p></div><button type="button" class="btn small" data-act="santara-z-mega-revisions">Apply both Z Mega reworks</button></div></section>';
 }
 async function importSantaraGroup(group){
  if(!GM_SITE||user?.uid!==GM_UID||!allowed)throw Error('GM authentication required.');
@@ -457,6 +458,88 @@ async function syncBaxcaliburRevision(){
  say('Mega Baxcalibur updated to 115/205/150/75/125/30 with Sword of Ruin. '+
   (existingForms.length?existingForms.length+' existing Mega definition(s) updated':'A new Mega definition was created')+
   '; '+assigned.length+' existing Mega assignment(s) synchronized. Artwork, held items and required stones were preserved.');
+ render();
+}
+
+
+// Publish the latest Mega Absol Z / Mega Garchomp Z reworks without erasing
+// Trainers' Pokémon, Mega Stones, HP, equipped moves or uploaded artwork.
+// Existing independent Mega links contain snapshots and must be refreshed.
+async function syncZMegaReworks(){
+ if(!GM_SITE||user?.uid!==GM_UID||!allowed)
+  throw Error('Only the root GM can publish Santara Mega reworks.');
+ const entries=santaraCatalogEntries('megas');
+ const ids=['absol-mega-z','garchomp-mega-z'];
+ const forms=ids.map(id=>entries.find(x=>x.collection==='santara_mega_forms'&&x.id===id));
+ const abilities=['foretold-ruin','skybreaker'].map(id=>entries.find(x=>x.collection==='santara_custom_abilities'&&x.id===id));
+ const moves=['calamity-slash','machbreak'].map(id=>entries.find(x=>x.collection==='santara_custom_moves'&&x.id===id));
+ if([...forms,...abilities,...moves].some(x=>!x))
+  throw Error('The final Z Mega definitions are incomplete in santara-catalog.js.');
+ const summary=forms.map(x=>x.data.name+' ('+Object.values(x.data.baseStats).join('/')+', '+x.data.ability+')').join('\n');
+ if(!confirm('Apply the finalized Santara reworks?\n\n'+summary+
+  '\n\nThis updates the two form templates, their abilities/signature moves, and existing assigned Mega snapshots. Pokémon level, HP, learned moves, held items, active forms, required stones, and artwork will be preserved. Custom ability/move descriptions are readable by approved Trainers.'))return;
+ say('Checking Mega forms and existing assigned snapshots…');
+ const [formCollection,assignmentCollection]=await Promise.all([
+  getDocs(collection(store,'santara_mega_forms')),
+  getDocs(collection(store,'santara_pokemon_mega_assignments'))
+ ]);
+ const norm=value=>String(value||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+ const matching=new Map();
+ const changes=[];
+ for(const preset of forms){
+  const species=preset.data.baseSpeciesKey,formName=norm(preset.data.name);
+  const canonical=formCollection.docs.find(s=>s.id===preset.id);
+  if(canonical&&(canonical.data().baseSpeciesKey!==species||
+     norm(canonical.data().name)!==formName))
+    throw Error('Existing Mega form '+preset.id+' conflicts with the chosen species/name. Nothing was changed.');
+  const all=formCollection.docs.filter(s=>s.data().baseSpeciesKey===species&&
+    norm(s.data().name)===formName);
+  matching.set(preset.id,all);
+  const assigned=assignmentCollection.docs.filter(s=>
+    s.data().megaForm?.baseSpeciesKey===species&&
+    norm(s.data().megaForm?.name)===formName);
+  changes.push({preset,all,assigned});
+ }
+ const count=abilities.length+moves.length+changes.reduce((n,x)=>n+Math.max(1,x.all.length)+x.assigned.length,0);
+ if(count>490)throw Error('Too many existing Mega assignments for one safe Firestore batch. Nothing was changed.');
+ const batch=writeBatch(store);
+ let updatedForms=0,createdForms=0,updatedAssignments=0;
+ for(const {preset,all,assigned} of changes){
+  if(!all.length){
+   batch.set(doc(store,'santara_mega_forms',preset.id),{
+    ...preset.data,updatedAt:serverTimestamp()
+   });createdForms++;
+  }else for(const snap of all){
+   // Keep the form's original slug, artwork URL/data and other GM metadata.
+   batch.update(snap.ref,{baseStats:preset.data.baseStats,types:preset.data.types,
+     ability:preset.data.ability,updatedAt:serverTimestamp()});updatedForms++;
+  }
+  for(const snap of assigned){
+   // The independent Mega assignment is authoritative for active Pokémon.
+   batch.update(snap.ref,{
+    'megaForm.baseStats':preset.data.baseStats,
+    'megaForm.types':preset.data.types,
+    'megaForm.ability':preset.data.ability,
+    updatedAt:serverTimestamp()
+   });updatedAssignments++;
+  }
+ }
+ for(const ability of abilities){
+  // Their effects belong to Mega forms; don't make them selectable on
+  // unrelated ordinary Pokémon in the custom ability editor.
+  batch.set(doc(store,ability.collection,ability.id),
+    {...ability.data,allowedSpeciesKeys:[],updatedAt:serverTimestamp()});
+ }
+ for(const move of moves){
+  // Replace any outdated definitions, including their required Mega
+  // scopes, slicing/contact flags, spread target, power and accuracy.
+  batch.set(doc(store,move.collection,move.id),
+    {...move.data,updatedAt:serverTimestamp()});
+ }
+ await batch.commit();
+ say('Both Z Mega reworks published: '+updatedForms+' existing form templates updated, '+
+   createdForms+' created, '+updatedAssignments+' active assignment snapshots synchronized; '+
+   '2 signature abilities and 2 moves refreshed. Artwork, Mega Stones, moves and HP were preserved.');
  render();
 }
 
@@ -1986,6 +2069,7 @@ root.addEventListener('click',async e=>{
   if(action==='santara-greninja-revision'&&GM_SITE){busy=true;await syncGreninjaRevision()}
   if(action==='santara-lucario-revision'&&GM_SITE){busy=true;await syncLucarioRevision()}
   if(action==='santara-baxcalibur-revision'&&GM_SITE){busy=true;await syncBaxcaliburRevision()}
+  if(action==='santara-z-mega-revisions'&&GM_SITE){busy=true;await syncZMegaReworks()}
   if(action==='rules'&&GM_SITE){view='rules';chosen='';render()}
   if(action==='mega-new'&&GM_SITE){editingMega=null;megaImported=false;view='mega-form';render()}
   if(action==='mega-edit'&&GM_SITE){editingMega={...megaForms.find(m=>m.slug===b.dataset.id)};megaImported=editingMega.source==='official';view='mega-form';render()}
